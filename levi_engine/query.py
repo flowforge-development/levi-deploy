@@ -924,7 +924,35 @@ def _phrases():
     gloss = dict(conn().execute(
         "SELECT strongs_base, MAX(gloss) FROM words WHERE gloss<>'' GROUP BY strongs_base"
     ).fetchall())
-    _phrase_cache = (M, ids, pdb, gloss, meta)
+    # USFM -> full-name book map (older exports carried USFM-coded vids;
+    # normalize both forms so the serving-spine lookup always lands).
+    USFM_FULL = {
+        "GEN": "Genesis", "EXO": "Exodus", "LEV": "Leviticus", "NUM": "Numbers",
+        "DEU": "Deuteronomy", "JOS": "Joshua", "JDG": "Judges", "RUT": "Ruth",
+        "1SA": "1Samuel", "2SA": "2Samuel", "1KI": "1Kings", "2KI": "2Kings",
+        "1CH": "1Chronicles", "2CH": "2Chronicles", "EZR": "Ezra", "NEH": "Nehemiah",
+        "EST": "Esther", "JOB": "Job", "PSA": "Psalms", "PRO": "Proverbs",
+        "ECC": "Ecclesiastes", "SNG": "SongofSolomon", "ISA": "Isaiah", "JER": "Jeremiah",
+        "LAM": "Lamentations", "EZK": "Ezekiel", "DAN": "Daniel", "HOS": "Hosea",
+        "JOL": "Joel", "AMO": "Amos", "OBA": "Obadiah", "JON": "Jonah", "MIC": "Micah",
+        "NAM": "Nahum", "HAB": "Habakkuk", "ZEP": "Zephaniah", "HAG": "Haggai",
+        "ZEC": "Zechariah", "MAL": "Malachi",
+        "MAT": "Matthew", "MRK": "Mark", "LUK": "Luke", "JHN": "John",
+        "ACT": "Acts", "ROM": "Romans", "1CO": "1Corinthians", "2CO": "2Corinthians",
+        "GAL": "Galatians", "EPH": "Ephesians", "PHP": "Philippians", "COL": "Colossians",
+        "1TH": "1Thessalonians", "2TH": "2Thessalonians", "1TI": "1Timothy",
+        "2TI": "2Timothy", "TIT": "Titus", "PHM": "Philemon", "HEB": "Hebrews",
+        "JAS": "James", "1PE": "1Peter", "2PE": "2Peter", "1JN": "1John",
+        "2JN": "2John", "3JN": "3John", "JUD": "Jude", "REV": "Revelation",
+    }
+    def norm_vid(vid):
+        if not vid:
+            return vid
+        parts = vid.split(".")
+        if len(parts) == 3 and parts[0] in USFM_FULL:
+            return f"{USFM_FULL[parts[0]]}.{parts[1]}.{parts[2]}"
+        return vid
+    _phrase_cache = (M, ids, pdb, gloss, meta, norm_vid)
     print(f"[levi] phrase index loaded: {meta['phrases']:,} pericopes x {meta['dim']}")
     return _phrase_cache
 
@@ -937,7 +965,7 @@ def semantic_phrase_search(q: str, limit: int = 12, testament: str = None, book:
     parts = _phrases()
     if parts is None:
         return {"error": "phrase index unavailable", "results": []}
-    M, ids, pdb, gloss, meta = parts
+    M, ids, pdb, gloss, meta, norm_vid = _phrases() if os.environ.get("LEVI_PHRASE_DIR") else parts
     b = resolve_book(book) if book else None
     limit = max(1, min(int(limit or 12), 40))
     try:
@@ -956,6 +984,7 @@ def semantic_phrase_search(q: str, limit: int = 12, testament: str = None, book:
         if not row:
             continue
         vid, lang, norm, surf, role = row
+        vid = norm_vid(vid)
         sc = float(scores[i])
         if vid not in verse_best or sc > verse_best[vid][0]:
             verse_best[vid] = (sc, int(i), lang, norm, surf, role)
