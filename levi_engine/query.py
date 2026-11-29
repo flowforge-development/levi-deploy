@@ -837,6 +837,12 @@ def semantic_search(q: str, limit: int = 15, testament: str = None, book: str = 
     q = (q or "").strip()
     if not q:
         return {"error": "q required", "results": []}
+
+    # Phrase-first engine takes over whenever its index exists (the expensive
+    # faithful build). The word engine below remains the fallback.
+    if os.environ.get("LEVI_PHRASE_DIR") and _phrases() is not None:
+        return semantic_phrase_search(q, limit=limit, testament=testament, book=book)
+
     import math
     import numpy as np
 
@@ -889,6 +895,110 @@ def semantic_search(q: str, limit: int = 15, testament: str = None, book: str = 
             break
     return {"query": q, "results": out, "index": "originals-words-graph",
             "vectors": len(ids_), "lang": "heb+grc"}
+
+
+# ── PHRASE-FIRST SEMANTIC (the expensive way; activates when the phrase
+# index ships under LEVI_PHRASE_DIR). Every result is a pericope with its
+# evidence chain: text in the original, its deduped words, Strong's + gloss
+# + domain, and the verse it lives in. Meaning over scores: the machine
+# ranks, the evidence convicts. ──────────────────────────────────────────
+_phrase_cache = None
+
+
+def _phrases():
+    global _phrase_cache
+    if _phrase_cache is not None:
+        return _phrase_cache
+    import json
+    import numpy as np
+    pdir = os.environ.get("LEVI_PHRASE_DIR", "")
+    if not pdir or not os.path.exists(os.path.join(pdir, "phrase_matrix.f32")):
+        _phrase_cache = None
+        return None
+    meta = json.load(open(os.path.join(pdir, "meta.json")))
+    ids = [l.strip() for l in open(os.path.join(pdir, "phrase_ids.txt")) if l.strip()]
+    M = np.memmap(os.path.join(pdir, "phrase_matrix.f32"), dtype=np.float32,
+                  mode="r", shape=(meta["phrases"], meta["dim"]))
+    pdb = sqlite3.connect(f"file:{os.path.join(pdir, 'phrases.db')}?mode=ro", uri=True, check_same_thread=False)
+    # glosses from the serving interlinear: strongs_base -> gloss
+    gloss = dict(conn().execute(
+        "SELECT strongs_base, MAX(gloss) FROM words WHERE gloss<>'' GROUP BY strongs_base"
+    ).fetchall())
+    _phrase_cache = (M, ids, pdb, gloss, meta)
+    print(f"[levi] phrase index loaded: {meta['phrases']:,} pericopes x {meta['dim']}")
+    return _phrase_cache
+
+
+def semantic_phrase_search(q: str, limit: int = 12, testament: str = None, book: str = None) -> dict:
+    q = (q or "").strip()
+    if not q:
+        return {"error": "q required", "results": []}
+    import numpy as np
+    parts = _phrases()
+    if parts is None:
+        return {"error": "phrase index unavailable", "results": []}
+    M, ids, pdb, gloss, meta = parts
+    b = resolve_book(book) if book else None
+    limit = max(1, min(int(limit or 12), 40))
+    try:
+        qv = _embed_query(q)
+    except Exception as exc:
+        return {"error": f"query embedding failed: {exc}", "results": []}
+    scores = M @ qv
+    kn = min(len(ids), 400)
+    top = np.argsort(-scores)[:kn]
+    # resolve top phrases to verses (best pericope per verse wins)
+    verse_best = {}
+    def phrase_row(i):
+        return pdb.execute("SELECT vid, lang, norm, surface, role FROM phrases WHERE id=?", (int(i),)).fetchone()
+    for i in top:
+        row = phrase_row(i)
+        if not row:
+            continue
+        vid, lang, norm, surf, role = row
+        sc = float(scores[i])
+        if vid not in verse_best or sc > verse_best[vid][0]:
+            verse_best[vid] = (sc, int(i), lang, norm, surf, role)
+    ranked = sorted(verse_best.items(), key=lambda t: -t[1][0])
+    out, seen = [], set()
+    for vid, (sc, pi, lang, norm, surf, role) in ranked:
+        v = _one("SELECT book, chapter, verse, kjv_text, testament FROM verses WHERE id=?", (vid,))
+        if not v or vid in seen:
+            continue
+        if b and v["book"] != b:
+            continue
+        if testament and v["testament"] != testament.upper():
+            continue
+        seen.add(vid)
+        # evidence chain: the pericope's own words with Strong's + gloss + domain
+        ev = []
+        for (widx,) in pdb.execute("SELECT w FROM phra_words WHERE p=? LIMIT 24", (pi,)):
+            wm = pdb.execute("SELECT lang, surface, norm, strongs, domains FROM word_meta WHERE widx=?", (widx,)).fetchone()
+            if not wm:
+                continue
+            wlang, wsurf, wnorm, wstrongs, wdomains = wm
+            codes = wstrongs.split(",") if wstrongs else []
+            g = []
+            for code in codes[:2]:
+                key = ("G" if wlang == "grc" else "H") + f"{int(code):04d}" if code.isdigit() else None
+                if key and key in gloss:
+                    g.append(gloss[key])
+            ev.append({
+                "lang": wlang, "surface": wsurf, "norm": wnorm,
+                "strongs": codes, "gloss": g, "domains": (wdomains.split(",") if wdomains else []),
+            })
+        out.append({
+            "ref": f'{v["book"]} {v["chapter"]}:{v["verse"]}',
+            "book": v["book"], "chapter": v["chapter"], "verse": v["verse"],
+            "kjv_text": v["kjv_text"],
+            "pericope": {"lang": lang, "text": surf or norm, "role": role},
+            "evidence": ev,
+            "score": round(sc, 4),
+        })
+        if len(out) >= limit:
+            break
+    return {"query": q, "results": out, "index": "originals-pericope-graph",
+            "phrases": meta["phrases"], "lang": "heb+grc+pericope"}
 
 
 # ── Graph-neighbor search: the brain's own 3D space ────────────────────
