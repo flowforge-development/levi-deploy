@@ -72,6 +72,11 @@ def get_verse(ref: str, translation_list=None) -> dict | None:
     v["language_tags"] = _rows(
         "SELECT lang,scope,word_start,word_end,note FROM lang_tags WHERE verse_id=? ORDER BY lang", (vid,))
     v["variants"] = _rows("SELECT pos,reading,witness,kind,note FROM variants WHERE verse_id=? ORDER BY pos", (vid,))
+    _VK = {"manuscript spelling/reading": "spelling/reading differs across manuscript traditions",
+           "ketiv/qere": "written form vs read form; synagogues pronounce the qere",
+           "STEPBible annotation": "editorial marker from the source tagging"}
+    for row in v["variants"]:
+        row["kind_note"] = _VK.get(row.get("kind", ""), "")
     v["cross_refs"] = crossrefs(ref, limit=20)
     v["topics"] = _rows("SELECT topic,source,entry FROM topics WHERE verse_id=? ORDER BY topic LIMIT 30", (vid,))
     v["book_context"] = _one("SELECT * FROM book_context WHERE book=?", (v["book"],))
@@ -140,6 +145,31 @@ def get_chapter(book: str, chapter: int) -> dict:
             "book_context": _one("SELECT * FROM book_context WHERE book=?", (b,))}
 
 
+_align_cache = None
+
+
+def _alignment() -> dict:
+    global _align_cache
+    if _align_cache is not None:
+        return _align_cache
+    import sqlite3 as sq
+    path = os.environ.get("LEVI_ALIGN_PATH", "lex_align.db")
+    d = {"grc": {}, "heb": {}}
+    try:
+        db = sq.connect(f"file:{path}?mode=ro", uri=True)
+        for g, h, gs, gn, hs, hn, n in db.execute(
+                "SELECT grc_strong, heb_strong, grc_surface, grc_norm, heb_surface, heb_norm, n FROM lex_align"):
+            d["grc"].setdefault(g, []).append({"strongs": h, "surface": hs, "norm": hn, "n": n})
+            d["heb"].setdefault(h, []).append({"strongs": g, "surface": gs, "norm": gn, "n": n})
+        _align_cache = d
+        total = sum(len(v) for v in d["grc"].values()) + sum(len(v) for v in d["heb"].values())
+        print(f"[levi] alignment index loaded: {total:,} directed joins")
+    except Exception as exc:
+        print(f"[levi] alignment index unavailable: {exc}")
+        _align_cache = d
+    return _align_cache
+
+
 def get_words(vid: str) -> list[dict]:
     words = _rows("SELECT * FROM words WHERE verse_id=? ORDER BY pos", (vid,))
     # attach best lexicon gloss/definition and domains
@@ -163,6 +193,20 @@ def get_words(vid: str) -> list[dict]:
             w["aramaic"] = _rows(
                 "SELECT aramaic,translit,gloss,confidence,note FROM aramaic_bridge WHERE greek_strong=?",
                 (w["strongs_base"],))
+        al = _alignment()
+        sb = w.get("strongs_base")
+        if sb and w.get("lang") == "grc":
+            w["hebrew_aligned"] = sorted(al["grc"].get(sb, []), key=lambda r: -r.get("n", 0))[:8]
+        elif sb and w.get("lang") == "heb":
+            w["greek_aligned"] = sorted(al["heb"].get(sb, []), key=lambda r: -r.get("n", 0))[:8]
+        for lst in (w.get("hebrew_aligned"), w.get("greek_aligned")):
+            if not lst:
+                continue
+            for a in lst:
+                lex = _one("SELECT gloss FROM lexicon WHERE strongs=? AND gloss<>'' "
+                           "ORDER BY CASE source WHEN 'TBESH' THEN 0 WHEN 'TBESG' THEN 0 "
+                           "WHEN 'SDBH' THEN 1 ELSE 2 END LIMIT 1", (a["strongs"],))
+                a["gloss"] = (lex or {}).get("gloss", "")
     return words
 
 
@@ -920,9 +964,17 @@ def _phrases():
     M = np.memmap(os.path.join(pdir, "phrase_matrix.f32"), dtype=np.float32,
                   mode="r", shape=(meta["phrases"], meta["dim"]))
     pdb = sqlite3.connect(f"file:{os.path.join(pdir, 'phrases.db')}?mode=ro", uri=True, check_same_thread=False)
-    # glosses from the serving interlinear: strongs_base -> gloss
+    # glossary glosses from the lexicon (TBESG/TBESH/Strongs priority;
+    # ASCII-only rows so lemma echoes and script glyphs never surface).
     gloss = dict(conn().execute(
-        "SELECT strongs_base, MAX(gloss) FROM words WHERE gloss<>'' GROUP BY strongs_base"
+        """SELECT strongs, COALESCE(
+               MAX(CASE WHEN source='TBESG' THEN gloss END),
+               MAX(CASE WHEN source='TBESH' THEN gloss END),
+               MAX(CASE WHEN source='Strongs' THEN gloss END),
+               MAX(CASE WHEN source='SDBH' THEN gloss END),
+               MAX(CASE WHEN source='LSJ' THEN gloss END),
+               MAX(gloss))
+           FROM lexicon WHERE gloss<>'' AND gloss GLOB '[ -~]*' GROUP BY strongs"""
     ).fetchall())
     # USFM -> full-name book map (older exports carried USFM-coded vids;
     # normalize both forms so the serving-spine lookup always lands).
@@ -1009,9 +1061,7 @@ def semantic_phrase_search(q: str, limit: int = 12, testament: str = None, book:
             codes = wstrongs.split(",") if wstrongs else []
             g = []
             for code in codes[:2]:
-                key = ("G" if wlang == "grc" else "H") + f"{int(code):04d}" if code.isdigit() else None
-                if key and key in gloss:
-                    g.append(gloss[key])
+                g.append(gloss.get(code, ""))
             ev.append({
                 "lang": wlang, "surface": wsurf, "norm": wnorm,
                 "strongs": codes, "gloss": g, "domains": (wdomains.split(",") if wdomains else []),

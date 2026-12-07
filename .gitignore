@@ -1,2 +1,4 @@
 .env
 verse_vectors.db
+__pycache__/
+*.pyc
